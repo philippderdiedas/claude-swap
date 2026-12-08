@@ -92,11 +92,15 @@ def build_usage_rows(usage: dict, fetched_at: float | None = None) -> list[Usage
                 amounts=f"${spend['used']:,.2f} / ${spend['limit']:,.2f}",
             )
         )
+    is_proxy = usage.get("source") == "proxy"
     for label, w in (("5h", usage.get("five_hour")), ("7d", usage.get("seven_day"))):
         if not w:
             continue
         if oauth.window_reset_passed(w):
-            rows.append(_passed_row(label, w))
+            if is_proxy:
+                rows.append(_window_row(label, w, 0.0, "", now))
+            else:
+                rows.append(_passed_row(label, w))
             continue
         # Pace only applies to the weekly (7d) window, never 5h (issue #125).
         marker = _pace_marker(w, fetched_at) if label == "7d" else ""

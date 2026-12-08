@@ -29,7 +29,7 @@ from claude_swap.exceptions import (
     SwitchError,
     ValidationError,
 )
-from claude_swap import oauth, subscription
+from claude_swap import oauth, proxy, subscription
 from claude_swap.claude_locks import claude_config_lock, claude_credentials_lock
 from claude_swap.json_output import (
     SCHEMA_VERSION,
@@ -4965,6 +4965,69 @@ class ClaudeAccountSwitcher:
             print(f"{dimmed(f'Moved from slot {migrate_from} → {slot}')}")
         print(f"{accent('Added')} Account {account_num}: {current_email} {muted(f'[{tag}]')}")
 
+    def _setup_token_path(self, account_num: str) -> Path:
+        """Path to an optional per-slot setup-token file."""
+        return self.backup_dir / "setup-tokens" / f"{account_num}.token"
+
+    def set_setup_token(self, identifier: str, token: str | None) -> tuple[str, str]:
+        """Attach or clear a setup-token (``sk-ant-oat01-...``) for an existing account.
+
+        Stored separately from the slot's OAuth/API-key credential so a profile
+        can hold a setup-token in addition to (or instead of) ``.credentials.json``.
+        """
+        account_num, email, _org_uuid = self.resolve_account(identifier)
+        path = self._setup_token_path(account_num)
+        if token is None:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            return account_num, email
+
+        cleaned = token.strip()
+        if not cleaned:
+            raise ValidationError("Token cannot be empty")
+        if looks_like_session_key(cleaned):
+            raise ValidationError(
+                "This is a claude.ai session key (sk-ant-sid...), not a setup-token."
+            )
+        if looks_like_api_key(cleaned):
+            raise ValidationError(
+                "This looks like a Console API key, not an OAuth setup-token (sk-ant-oat...)."
+            )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(path, cleaned + "\n", mode=0o600)
+        return account_num, email
+
+    def get_setup_token(self, account_num: str) -> str | None:
+        """Return the setup-token for ``account_num`` if one is configured.
+
+        Checks the per-slot setup-token file first (attached via ``set-token``),
+        then falls back to the slot's stored credential if it is itself a
+        setup-token (added via ``add-token``).
+        """
+        path = self._setup_token_path(account_num)
+        try:
+            raw = path.read_text(encoding="utf-8").strip()
+            if raw:
+                return raw
+        except OSError:
+            pass
+
+        data = self._get_sequence_data()
+        acct = (data or {}).get("accounts", {}).get(str(account_num))
+        if not acct:
+            return None
+        email = acct.get("email", "")
+        creds, _unreadable = self._read_account_credentials_ex(str(account_num), email)
+        if not creds:
+            return None
+        oauth_data = oauth.extract_oauth_data(creds)
+        if oauth.is_setup_token(oauth_data):
+            token = (oauth_data or {}).get("accessToken")
+            return str(token) if token else None
+        return None
+
     def add_account_from_token(
         self,
         token: str,
@@ -6947,10 +7010,35 @@ class ClaudeAccountSwitcher:
                     [num], {num: identities[num]}, claims={}
                 )
                 entries = store.entries(identities, models)
+        now = store.clock()
+        proxy_usages: dict[str, dict] = {}
+        for num in info_by_num:
+            pu = proxy.load_proxy_usage(self.backup_dir, num, now=now)
+            if pu is not None:
+                proxy_usages[num] = pu
+
+        # Setup-token accounts without headerProbe (or accounts with local
+        # proxy usage and no regular OAuth token) read from the proxy state
+        # file instead of hitting /api/oauth/usage.
+        header_probe = load_usage_settings(self.backup_dir).header_probe
+        proxy_only: set[str] = set()
+        for num, info in info_by_num.items():
+            if num in sentinels:
+                continue
+            creds_oauth = oauth.extract_oauth_data(info[5])
+            is_setup = oauth.is_setup_token(creds_oauth) or (
+                self._setup_token_path(num).is_file()
+                and not (creds_oauth and creds_oauth.get("refreshToken"))
+            )
+            if is_setup and not header_probe and num in proxy_usages:
+                proxy_only.add(num)
+
         requested = [
             num
             for num in info_by_num
-            if num not in sentinels and (fetch is None or num in fetch)
+            if num not in sentinels
+            and num not in proxy_only
+            and (fetch is None or num in fetch)
         ]
         struck_ok = relogged | session_relogged
         if fetch is None:
@@ -7037,10 +7125,33 @@ class ClaudeAccountSwitcher:
         for num in struck_ok - accepted:
             sentinels[num] = USAGE_RELOGIN_REQUIRED
 
-        return {
-            num: with_sentinel(entries[num], sentinels.get(num))
-            for num in info_by_num
-        }
+        # Overlay passive proxy rate-limit measurements when available and
+        # either the account has no newer OAuth reading or is a setup-token
+        # account without headerProbe.
+        result_entries: dict[str, UsageEntry] = {}
+        for num in info_by_num:
+            entry = with_sentinel(entries[num], sentinels.get(num))
+            pu = proxy_usages.get(num)
+            if pu is not None:
+                pu_ts = pu.get("updated_at")
+                pu_ts_f = float(pu_ts) if isinstance(pu_ts, (int, float)) else now
+                use_proxy = (
+                    num in proxy_only
+                    or entry.last_good is None
+                    or entry.last_error == "setup-token"
+                    or (entry.fetched_at is not None and pu_ts_f > entry.fetched_at)
+                )
+                if use_proxy:
+                    entry = dataclasses.replace(
+                        entry,
+                        last_good=pu,
+                        fetched_at=pu_ts_f,
+                        age_s=max(0.0, now - pu_ts_f),
+                        last_error=None,
+                        sentinel=None,
+                    )
+            result_entries[num] = entry
+        return result_entries
 
     def _active_login_replaced(
         self,
@@ -8017,6 +8128,98 @@ class ClaudeAccountSwitcher:
         else:
             print(f"{bolded('Status:')} {current_email} {dimmed('(not managed)')}")
         return None
+
+    def check_usage_threshold(
+        self,
+        identifier: str | None = None,
+        threshold: float = 0.85,
+        now: float | None = None,
+    ) -> dict:
+        """Check whether an account's 5h or 7d utilization is at or above ``threshold``.
+
+        ``threshold`` may be a 0-1 fraction (e.g. ``0.85``) or a 0-100 percentage
+        (e.g. ``85``). Windows whose reset timestamp has already passed report
+        ``0.0%`` and never trigger.
+        """
+        threshold_pct = float(threshold) * 100.0 if threshold <= 1.0 else float(threshold)
+        cur = self._usage_store.clock() if now is None else now
+
+        data = self._get_sequence_data_migrated()
+        if not data or not data.get("accounts"):
+            raise AccountNotFoundError("No managed accounts found.")
+
+        if identifier is None:
+            identity = self._get_current_account()
+            if identity is None:
+                raise AccountNotFoundError("No active Claude account found.")
+            account_num, live = self._active_slot(data, identity)
+            if not account_num:
+                raise AccountNotFoundError("Active Claude account is not managed by cswap.")
+            acct = data["accounts"][account_num]
+            email = acct.get("email", "")
+            org_uuid = acct.get("organizationUuid", "") or ""
+            entry, _ = self._active_account_usage(account_num, email, org_uuid, live)
+        else:
+            account_num, email, org_uuid = self.resolve_account(identifier)
+            acct = data["accounts"][account_num]
+            creds, _ = self._read_account_credentials_ex(account_num, email)
+            active_num = self.current_account_number()
+            is_active = active_num == account_num
+            info = (
+                int(account_num),
+                email,
+                acct.get("organizationName", "") or "",
+                org_uuid or "",
+                is_active,
+                creds or "",
+                acct.get("alias", "") or "",
+            )
+            entry = self._collect_usage_entries([info])[account_num]
+
+        usage = entry.last_good
+        if usage is None:
+            usage = proxy.load_proxy_usage(self.backup_dir, account_num, now=cur)
+
+        exceeded: list[dict] = []
+        windows_out: dict[str, dict | None] = {"five_hour": None, "seven_day": None}
+        if isinstance(usage, dict):
+            for label, key in (("5h", "five_hour"), ("7d", "seven_day")):
+                w = usage.get(key)
+                if not isinstance(w, dict):
+                    continue
+                if oauth.window_reset_passed(w, now=cur):
+                    eff_pct = 0.0
+                else:
+                    raw_pct = w.get("pct")
+                    eff_pct = float(raw_pct) if isinstance(raw_pct, (int, float)) else None
+                resets_at = w.get("resets_at")
+                reset_strs = oauth.fresh_reset_strings(w) if resets_at else None
+                countdown = reset_strs[0] if reset_strs else None
+                windows_out[key] = {
+                    "pct": eff_pct,
+                    "resets_at": resets_at,
+                    "resets_in": countdown,
+                }
+                if eff_pct is not None and eff_pct >= threshold_pct:
+                    exceeded.append({
+                        "window": label,
+                        "pct": eff_pct,
+                        "resets_at": resets_at,
+                        "resets_in": countdown,
+                    })
+
+        return {
+            "schemaVersion": SCHEMA_VERSION,
+            "ok": len(exceeded) == 0,
+            "threshold": threshold_pct,
+            "account": {
+                "number": int(account_num),
+                "email": email,
+            },
+            "five_hour": windows_out["five_hour"],
+            "seven_day": windows_out["seven_day"],
+            "exceeded": exceeded,
+        }
 
     def _first_run_setup(self) -> None:
         """First-run setup workflow."""

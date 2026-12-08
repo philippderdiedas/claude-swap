@@ -65,6 +65,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -74,6 +75,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
 
 from claude_swap import macos_keychain, spawn
+from claude_swap.proxy import RateLimitProxy, usage_file_for_profile
 from claude_swap.claude_locks import proper_lockfile
 from claude_swap.exceptions import (
     AccountNotFoundError,
@@ -840,6 +842,28 @@ class SessionManager:
         # _exec's claude and never returns) — and before setup_session.
         self._ensure_not_api_key(account_num, email)
 
+        setup_token = self.switcher.get_setup_token(account_num)
+        warn_env = os.environ.get("CSWAP_WARN_THRESHOLD", "").strip()
+        if warn_env:
+            try:
+                threshold_val = float(warn_env)
+                check_res = self.switcher.check_usage_threshold(
+                    account_num, threshold=threshold_val
+                )
+                if not check_res["ok"]:
+                    details = ", ".join(
+                        f"{w['window']} {w['pct']:.1f}%"
+                        + (f" (resets in {w['resets_in']})" if w.get("resets_in") else "")
+                        for w in check_res["exceeded"]
+                    )
+                    warning(
+                        f"Account-{account_num} ({email}) is at/above "
+                        f"{check_res['threshold']:.0f}% threshold: {details}. "
+                        "Consider switching profiles before spawning subagents."
+                    )
+            except Exception:
+                pass
+
         config_dir_preset = os.environ.get("CLAUDE_CONFIG_DIR")
         # Same-account fast path: never create a second credential copy
         # for the account that is already the active default login —
@@ -894,7 +918,20 @@ class SessionManager:
             env = dict(os.environ)
             # Run on the default login, not on the preset profile.
             env.pop("CLAUDE_CONFIG_DIR", None)
-            self._exec(claude_bin, claude_args, env=env)
+            if setup_token:
+                env["CLAUDE_CODE_OAUTH_TOKEN"] = setup_token
+                env["CSWAP_PROFILE_SLOT"] = account_num
+                if os.environ.get("CSWAP_NO_PROXY", "").strip().lower() not in ("1", "true", "yes"):
+                    proxy = RateLimitProxy(
+                        usage_file_for_profile(self.switcher.backup_dir, account_num),
+                        account_num,
+                    ).start()
+                    env["ANTHROPIC_BASE_URL"] = proxy.base_url
+                    self._exec(claude_bin, claude_args, env=env, proxy=proxy)
+                else:
+                    self._exec(claude_bin, claude_args, env=env)
+            else:
+                self._exec(claude_bin, claude_args, env=env)
         if config_dir_preset:
             warning(
                 f"CLAUDE_CONFIG_DIR is already set ({config_dir_preset}); "
@@ -924,7 +961,21 @@ class SessionManager:
             f"{accent('Launching')} Account-{account_num} ({email}) "
             f"{muted('[session mode]')}"
         )
-        self._exec(claude_bin, claude_args, env=_probe_env(session_dir))
+        launch_env = _probe_env(session_dir)
+        if setup_token:
+            launch_env["CLAUDE_CODE_OAUTH_TOKEN"] = setup_token
+            launch_env["CSWAP_PROFILE_SLOT"] = account_num
+            if os.environ.get("CSWAP_NO_PROXY", "").strip().lower() not in ("1", "true", "yes"):
+                proxy = RateLimitProxy(
+                    usage_file_for_profile(self.switcher.backup_dir, account_num),
+                    account_num,
+                ).start()
+                launch_env["ANTHROPIC_BASE_URL"] = proxy.base_url
+                self._exec(claude_bin, claude_args, env=launch_env, proxy=proxy)
+            else:
+                self._exec(claude_bin, claude_args, env=launch_env)
+        else:
+            self._exec(claude_bin, claude_args, env=launch_env)
 
     def _history_on_the_fast_path(
         self, session_dir: Path, share_history: bool
@@ -1082,15 +1133,59 @@ class SessionManager:
             )
         self._exec(claude_bin, claude_args, env=dict(os.environ))
 
-    def _exec(self, claude_bin: str, claude_args: list[str], env: dict[str, str]) -> NoReturn:
+    def _exec(
+        self,
+        claude_bin: str,
+        claude_args: list[str],
+        env: dict[str, str],
+        proxy: RateLimitProxy | None = None,
+    ) -> NoReturn:
         """Hand the terminal over to claude. Never returns.
 
-        POSIX: ``execvpe`` replaces the cswap process entirely (the lock is
-        already released — an exec'd claude must never inherit a held flock).
-        Windows: ``os.exec*`` detaches from the console confusingly, so stay
-        resident as a thin wrapper and mirror claude's exit code.
+        POSIX without proxy: ``execvpe`` replaces the cswap process entirely (the
+        lock is already released — an exec'd claude must never inherit a held
+        flock).
+        When a local ``RateLimitProxy`` is active (or on Windows): stay resident
+        as a thin wrapper so the proxy is cleanly shut down when claude exits,
+        and mirror claude's exit code.
         """
         argv = [claude_bin, *claude_args]
+        if proxy is not None:
+            proc: subprocess.Popen[bytes] | None = None
+            prev_handlers: dict[int, object] = {}
+
+            def _forward_signal(signum: int, _frame: object) -> None:
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.send_signal(signum)
+                    except OSError:
+                        pass
+
+            if sys.platform != "win32":
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    try:
+                        prev_handlers[sig] = signal.getsignal(sig)
+                        signal.signal(sig, _forward_signal)
+                    except (OSError, ValueError):
+                        pass
+            try:
+                proc = subprocess.Popen(argv, env=env)
+                rc = proc.wait()
+            except KeyboardInterrupt:
+                if proc is not None and proc.poll() is None:
+                    proc.terminate()
+                    rc = proc.wait()
+                else:
+                    rc = 130
+            finally:
+                for sig, handler in prev_handlers.items():
+                    try:
+                        signal.signal(sig, handler)  # type: ignore[arg-type]
+                    except (OSError, ValueError):
+                        pass
+                proxy.stop()
+            sys.exit(rc)
+
         if sys.platform == "win32":
             try:
                 rc = subprocess.run(argv, env=env).returncode
@@ -1327,6 +1422,10 @@ class SessionManager:
             self._sync_sharing(session_dir, share, share_history)
 
             verdict = self._session_validity(session_dir, email, org_uuid)
+            if verdict != "valid" and self.switcher.get_setup_token(account_num):
+                # Profile has a setup-token injected via CLAUDE_CODE_OAUTH_TOKEN,
+                # so it does not rely on .credentials.json being fresh.
+                verdict = "valid"
             # NEITHER probe-failure verdict may reach `_cleanup_failed_session`
             # below: it deletes the Keychain entry and the whole directory, and
             # running it here would destroy a profile we never managed to look

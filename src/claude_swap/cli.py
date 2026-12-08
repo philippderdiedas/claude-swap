@@ -835,6 +835,183 @@ Examples:
         sys.exit(130)
 
 
+def _check_command(argv: list[str]) -> None:
+    """Handle `cswap check [NUM|EMAIL] [--threshold FLOAT] [--json]`."""
+    default_raw = os.environ.get("CSWAP_WARN_THRESHOLD", "0.85")
+    try:
+        default_threshold = float(default_raw)
+    except ValueError:
+        default_threshold = 0.85
+
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} check",
+        description=(
+            "Pre-flight rate-limit check: exits non-zero if the active (or "
+            "specified) account's 5h or 7d utilization meets/exceeds the threshold."
+        ),
+    )
+    parser.add_argument(
+        "account",
+        nargs="?",
+        metavar="NUM|EMAIL",
+        help="Account to check (defaults to the active account).",
+    )
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=default_threshold,
+        help=(
+            "Utilization threshold as 0-1 fraction or 0-100 percentage "
+            "(default: CSWAP_WARN_THRESHOLD or 0.85)."
+        ),
+    )
+    parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+    args = parser.parse_args(argv)
+
+    if not math.isfinite(args.threshold) or args.threshold <= 0:
+        parser.error("--threshold must be a positive number")
+
+    try:
+        switcher = ClaudeAccountSwitcher(debug=args.debug, interactive=False)
+        result = switcher.check_usage_threshold(
+            args.account, threshold=args.threshold
+        )
+    except ClaudeSwitchError as exc:
+        if args.json:
+            print(json.dumps(error_envelope(exc), indent=2))
+        else:
+            error(f"Error: {exc}")
+        sys.exit(1)
+
+    if args.json:
+        print(json.dumps(result, indent=2))
+        sys.exit(0 if result["ok"] else 1)
+
+    acct = result["account"]
+    label = f"Account-{acct['number']} ({acct['email']})"
+    if result["ok"]:
+        parts: list[str] = []
+        for win_label, key in (("5h", "five_hour"), ("7d", "seven_day")):
+            w = result.get(key)
+            if isinstance(w, dict) and w.get("pct") is not None:
+                s = f"{win_label}: {w['pct']:.1f}%"
+                if w.get("resets_in"):
+                    s += f" (resets in {w['resets_in']})"
+                parts.append(s)
+        detail = f" [{', '.join(parts)}]" if parts else ""
+        print(f"{accent('OK:')} {label} is below {result['threshold']:.0f}% threshold{detail}")
+        sys.exit(0)
+
+    exceeded_str = ", ".join(
+        f"{w['window']} {w['pct']:.1f}%"
+        + (f" (resets in {w['resets_in']})" if w.get("resets_in") else "")
+        for w in result["exceeded"]
+    )
+    warning(
+        f"WARNING: {label} is at/above {result['threshold']:.0f}% threshold: "
+        f"{exceeded_str}. Consider switching profiles before spawning subagents.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+
+def _set_token_command(argv: list[str]) -> None:
+    """Handle `cswap set-token NUM|EMAIL [TOKEN|-|--clear]`."""
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} set-token",
+        description=(
+            "Attach or clear a setup-token (sk-ant-oat01-...) for an existing "
+            "account profile, in addition to or instead of .credentials.json."
+        ),
+    )
+    parser.add_argument(
+        "account",
+        metavar="NUM|EMAIL",
+        help="Target account (number, email, or alias).",
+    )
+    parser.add_argument(
+        "token",
+        nargs="?",
+        default=None,
+        help="Setup-token value, or '-' to read one line from stdin.",
+    )
+    parser.add_argument(
+        "--clear",
+        action="store_true",
+        help="Remove any attached setup-token from the profile.",
+    )
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+    args = parser.parse_args(argv)
+
+    try:
+        switcher = ClaudeAccountSwitcher(debug=args.debug, interactive=False)
+        if args.clear:
+            num, email = switcher.set_setup_token(args.account, None)
+            print(f"{accent('Cleared')} setup-token for Account-{num} ({email}).")
+        else:
+            import getpass
+
+            tok = args.token
+            if tok == "-":
+                tok = sys.stdin.readline().rstrip("\n")
+            elif tok is None:
+                tok = getpass.getpass("Setup token: ")
+            num, email = switcher.set_setup_token(args.account, tok)
+            print(f"{accent('Saved')} setup-token for Account-{num} ({email}).")
+    except ClaudeSwitchError as exc:
+        error(f"Error: {exc}")
+        sys.exit(1)
+
+
+def _statusline_hook_command(argv: list[str]) -> None:
+    """Handle `cswap statusline-hook [--slot NUM]` (reads Claude Code statusLine JSON from stdin)."""
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} statusline-hook",
+        description=(
+            "Read Claude Code statusLine JSON from stdin and record rate_limits "
+            "into <backup_dir>/usage/<slot>.json. Produces no stdout output."
+        ),
+    )
+    parser.add_argument(
+        "--slot",
+        default=None,
+        help="Target account slot (defaults to CSWAP_PROFILE_SLOT or active slot).",
+    )
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+    args = parser.parse_args(argv)
+
+    try:
+        raw = sys.stdin.read()
+        if not raw.strip():
+            sys.exit(0)
+        payload = json.loads(raw)
+    except Exception:
+        sys.exit(0)
+
+    if not isinstance(payload, dict):
+        sys.exit(0)
+
+    from claude_swap import proxy
+
+    slot = args.slot or os.environ.get("CSWAP_PROFILE_SLOT", "").strip() or None
+    backup_dir = paths.get_backup_root()
+    if not slot:
+        try:
+            switcher = ClaudeAccountSwitcher(debug=args.debug, interactive=False)
+            backup_dir = switcher.backup_dir
+            slot = switcher.current_account_number()
+        except Exception:
+            sys.exit(0)
+
+    if slot:
+        try:
+            proxy.record_statusline_usage(backup_dir, slot, payload)
+        except Exception:
+            pass
+    sys.exit(0)
+
+
 def _alias_command(argv: list[str]) -> None:
     """Handle `cswap alias [NUM|EMAIL] [NAME] [--unset]`.
 
@@ -1779,6 +1956,15 @@ def main() -> None:
         return
     if argv and argv[0] == "alias":
         _alias_command(argv[1:])
+        return
+    if argv and argv[0] == "check":
+        _check_command(argv[1:])
+        return
+    if argv and argv[0] == "set-token":
+        _set_token_command(argv[1:])
+        return
+    if argv and argv[0] == "statusline-hook":
+        _statusline_hook_command(argv[1:])
         return
     if argv and argv[0] == "threshold":
         _threshold_command(argv[1:])
